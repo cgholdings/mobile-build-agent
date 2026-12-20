@@ -12,8 +12,7 @@ If `tart`/`vault` aren't on your PATH in a new shell: `export PATH=/opt/homebrew
 ## Already done (automated, verified)
 - Homebrew, **Tart 2.32.1**, **Vault CLI**, Python 3.12 venv, agent code.
 - **Base VM image `mobile-builder-base`** — Flutter, melos, fastlane, Android SDK 34, cocoapods, iOS SDK.
-- **Vault Agent** (AppRole) renders + refreshes: CA, `vault/rabbitmq.env`, `vault/publish.env`,
-  `secrets/asc_key.p8`, `secrets/play-sa.json`, `secrets/upload-keystore.jks`.
+- **Vault Agent** supplies the internal CA, `vault/rabbitmq.env` and its own token sink.
 - **Build agent online** — connected to `rabbitmq.tech.cgholdings.internal:5671` (TLS), consuming
   `mobile.builds` as `mac-m4-01`. Both LaunchAgents installed (`RunAtLoad`+`KeepAlive`).
 - Build pipeline: checkout → `melos bootstrap` → `melos run gen` → build in `app/` → signed AAB
@@ -70,27 +69,79 @@ Then reboot once and re-run the above — proves auto-login + auto-start actuall
 Also confirm it's visible as a consumer: RabbitMQ mgmt UI `https://rabbitmq-mgmt.tech.cgholdings.internal`
 (over VPN) → Connections/Consumers → `cg-build-agent/mac-m4-01`.
 
-## 6. Test the full pipe from Argo (run on the cluster / machine with `argo`)
-Job schema is `{job_id, repo, ref, make_target}` — the agent runs `git checkout <ref>` →
-`make init` → `make <make_target>`; the **repo's Makefile owns build + publish**.
-`make_target` ∈ `deploy-staging` (Firebase) · `deploy-production` (TestFlight + Play internal) ·
-`promote-release` (App Store + Play production).
+## Staging credentials
+
+Pause new submissions and drain queued and active jobs on every Mac. Install the
+platform roles first. The host logs in for each job using the approved role below.
+Only the resulting token, valid for at most one hour, enters the VM.
+
+| AppRole | Approves | Vault inputs |
+|---|---|---|
+| `mobile-staging-e2e` | Both test lanes on current main or a labeled same-repo PR | Montage mobile config and staging test account |
+| `mobile-staging-android` | Android deployment on current main | Mobile config and Firebase |
+| `mobile-staging-ios` | iOS or combined deployment on current main | Mobile config, Firebase, Match password and App Store Connect |
+
+For each Mac and role, have the Vault operator deliver the role ID and a fresh
+response-wrapping token through an approved private channel. The role ID comes
+from `auth/approle/role/<role>/role-id`. Request a wrapped write to
+`auth/approle/role/<role>/secret-id` with a short wrapping TTL. Preserve the
+accessor for revocation. Never pass these inputs in command arguments.
+
+Run the following in Bash from the agent checkout as the LaunchAgent user. The
+same steps replace credentials. Revoke the old SecretIDs after verifying the new jobs.
+
 ```bash
-argo submit --from workflowtemplate/run-mobile-build -n argo \
-  -p job-json='{"repo":"https://github.com/cgholdings/mobile-app.git","ref":"main","make_target":"deploy-staging"}'
+(
+  set +x
+  set -eu
+  umask 077
+  export VAULT_ADDR=https://vault.tech.cgholdings.internal
+  export VAULT_CACERT="$PWD/vault/platform-ca.crt"
+  for role in mobile-staging-e2e mobile-staging-android mobile-staging-ios; do
+    dir="secrets/$role"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    read -rs -p "$role role ID " rid </dev/tty
+    read -rs -p " wrapping token " wrap </dev/tty
+    test -n "$rid" && test -n "$wrap" || exit 1
+    tmp=$(mktemp "$dir/.unwrap.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    VAULT_TOKEN="$wrap" vault unwrap -field=secret_id > "$tmp"
+    test -s "$tmp"
+    printf '%s' "$rid" > "$dir/role_id"
+    chmod 600 "$dir/role_id"
+    mv "$tmp" "$dir/secret_id"
+    unset wrap rid
+  done
+)
 ```
-Watch it on the Mac:
+
+## 6. Verify the approved staging rollout
+
+Update every idle agent and restart its build service with
+`launchctl kickstart -k gui/$(id -u)/com.cgholdings.buildagent`. Confirm the
+installed Argo dispatcher pins the source SHA and both PR checks forward
+`staging_pr`. Old agents must be offline before resuming submissions. Verify the
+new config and account paths and coordinate the mobile-app merge, which triggers
+Firebase distribution. Check the staging deployment from main and an approved
+PR test on both platforms. The PR merge gate can merge a passing PR.
+
+Verify each checkout SHA and Vault audit role. A stale revision, unapproved PR
+or missing role must fail without a build. Confirm VM inputs and Android handoff
+files were deleted. If a check fails, pause delivery and restore the previously
+verified reader, credentials, dispatcher and agent revisions as a set.
+
+Watch the Mac during the run.
 ```bash
 tail -f $AGENT/logs/agent.out.log        # job pickup + phase status
 ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-**Prerequisites for a real build to pass** (both cluster/repo-side):
-- **Git auth** for the private repo — a deploy key in Vault (rendered to `_creds.git_ssh_key`).
-- **Gradle URL** pinned to GitHub in the repo (the default CDN fails from this VPN — see below).
-- The **mobile-app Makefile's cred contract**: it must read the Vault creds under the env-var names
-  the agent exports (see the credentials block in `vm-build.sh`) — confirm/align with the repo owner.
+The dispatcher supplies the read-only checkout token for staging. When iOS
+profiles need renewal it also supplies write access scoped to `ios-certificates`.
+The staging role can read the existing shared Apple and Firebase credentials.
+Restrict those provider accounts separately if they need narrower rights.
 
 ---
 

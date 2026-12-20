@@ -14,6 +14,8 @@ Guest responsibilities live in vm-build.sh (git checkout, fvm flutter build, fas
 """
 import json
 import os
+from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -22,6 +24,7 @@ import uuid
 
 import paramiko
 
+import staging
 from android_e2e import AndroidE2E, AndroidE2EError
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +32,11 @@ GUEST_MOUNT = "/Volumes/My Shared Files/io"   # where Tart mounts our --dir=io:.
 ARTIFACT_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".txt": "text/plain"}
 # The guest runs repository code, so it reports progress only; the terminal status is the agent's.
 GUEST_STATES = ("building", "publishing")
+RELEASE_TARGETS = {
+    f"{platform}{lane}"
+    for platform in ("", "ios-", "android-")
+    for lane in ("deploy-production-preview", "deploy-production", "promote-release")
+} | {"ios-e2e-smoke-production", "android-e2e-smoke-production"}
 
 
 class BuildError(Exception):
@@ -108,33 +116,41 @@ class TartRunner:
         os.makedirs(sec_dir, exist_ok=True)
         os.makedirs(os.path.join(jobdir, "out"), exist_ok=True)
 
-        # context.json = the job + Vault access for the VM's fastlane (which reads creds from Vault
-        # itself). Inject VAULT_ADDR + the current Vault Agent token; optionally an SSH deploy key.
         vb = self.cfg.get("vault_bridge", {})
         ctx = dict(job)
         ctx["vault_addr"] = vb.get("addr", "https://vault.tech.cgholdings.internal")
-        token_file = vb.get("token_file", os.path.join(HERE, "vault", "token"))
-        try:
-            with open(token_file) as tf:
-                ctx["vault_token"] = tf.read().strip()
-        except OSError:
-            ctx["vault_token"] = ""
-        # optional SSH deploy-key fallback (used only if the job carries no github_token)
         ctx["_creds"] = {"git_ssh_key": None, "vault_cacert": None}
-        # The internal platform CA (kept fresh by Vault Agent), so tools in the VM can verify
-        # Vault's certificate instead of disabling verification.
         ca = (self.cfg.get("broker") or {}).get("tls_ca_file") or os.path.join(HERE, "vault",
                                                                              "platform-ca.crt")
+        target = job["make_target"]
+        if target in staging.ROLES:
+            try:
+                ctx["vault_token"] = staging.vault_token(job, ctx["vault_addr"], ca)
+            except staging.AuthorizationError as exc:
+                raise BuildError(str(exc), phase="creds") from None
+            except Exception as exc:
+                # A rejected job must terminate before the broker can requeue it.
+                raise BuildError(f"Staging authorization failed ({type(exc).__name__})", phase="creds") from None
+        elif target in RELEASE_TARGETS and "staging_pr" not in job and "match_token" not in job:
+            token_file = vb.get("token_file", os.path.join(HERE, "vault", "token"))
+            try:
+                with open(token_file) as tf:
+                    ctx["vault_token"] = tf.read().strip()
+            except OSError:
+                raise BuildError("Release Vault token unavailable", phase="creds") from None
+        else:
+            raise BuildError("Unrecognized mobile lane or credentials", phase="creds")
         if os.path.exists(ca):
             shutil.copy2(ca, os.path.join(sec_dir, "platform-ca.crt"))
             ctx["_creds"]["vault_cacert"] = f"{GUEST_MOUNT}/in/secrets/platform-ca.crt"
         sshk = (self.cfg.get("git") or {}).get("ssh_key")
-        if sshk and os.path.exists(sshk):
+        if target in RELEASE_TARGETS and sshk and os.path.exists(sshk):
             dst = os.path.join(sec_dir, "git_ssh_key")
             shutil.copy2(sshk, dst)
             os.chmod(dst, 0o600)
             ctx["_creds"]["git_ssh_key"] = f"{GUEST_MOUNT}/in/secrets/git_ssh_key"
-        with open(os.path.join(in_dir, "context.json"), "w") as f:
+        with open(os.path.join(in_dir, "context.json"), "x") as f:
+            os.fchmod(f.fileno(), 0o600)
             json.dump(ctx, f, indent=2)
         shutil.copy2(os.path.join(HERE, "vm-build.sh"), os.path.join(in_dir, "vm-build.sh"))
 
@@ -182,16 +198,21 @@ class TartRunner:
         """Runs one execution of the job. Raises BuildError for a failed job, and lets
         lease.check()'s JobLost through when the job's delivery is lost."""
         job_id = job["job_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", job_id):
+            raise BuildError("Invalid mobile job ID", phase="creds")
         execution = uuid.uuid4().hex[:6]
         vm = f"build-{job_id[:8]}-{execution}"
         jobdir = os.path.join(self.workspace, f"{job_id}.{execution}")
         with self._active_dirs_lock:
             self._active_dirs.add(jobdir)
-        os.makedirs(jobdir, exist_ok=True)
+        os.makedirs(jobdir, mode=0o700)
         log_tail: list[str] = []
         run_proc = None
         stream_fp = None
         holds_vm_slot = [False]
+        output = Path(jobdir, "out")
+        handoff = output / "android-e2e"
+        outputs_verified = False
 
         def teardown_vm():
             if not holds_vm_slot[0]:
@@ -243,14 +264,14 @@ class TartRunner:
             flush_logs()
 
         try:
+            self._take_vm_slot(lease)
+            holds_vm_slot[0] = True
             self._stage(job, jobdir)   # creates jobdir/out before we open a log in it
             # host-side combined-output log; survives VM teardown (kept until _prune rotates it)
             try:
                 stream_fp = open(os.path.join(jobdir, "out", "stream.log"), "w", buffering=1)
             except OSError:
                 stream_fp = None
-            self._take_vm_slot(lease)
-            holds_vm_slot[0] = True
             status_cb(state="building", phase="boot", progress=0.02, message=f"cloning VM {vm}")
             self._tart("clone", self.base, vm)
             self._tart("set", vm, "--cpu", str(self.cpus), "--memory", str(self.mem * 1024))
@@ -285,6 +306,15 @@ class TartRunner:
                 self._handle_line(buf, status_cb, on_log)
             flush_logs(force=True)
             cli.close()
+            teardown_vm()
+
+            # A guest can populate the share with links to files that only exist on the host.
+            for directory in (output, handoff, output / "artifacts"):
+                if directory.is_symlink():
+                    raise BuildError("Unexpected link in VM output")
+                if directory.is_dir() and any(item.is_symlink() for item in directory.iterdir()):
+                    raise BuildError("Unexpected link in VM output")
+            outputs_verified = True
 
             result_path = os.path.join(jobdir, "out", "result.json")
             result = {}
@@ -297,9 +327,7 @@ class TartRunner:
                                  platform=result.get("platform"),
                                  progress=result.get("progress", 0.5))
 
-            handoff = os.path.join(jobdir, "out", "android-e2e")
             if os.path.exists(os.path.join(handoff, "run.json")):
-                teardown_vm()   # free the VM's CPU/RAM before booting the emulator
                 flush_logs(force=True)
                 status_cb(state="building", phase="e2e", platform="android", progress=0.8,
                           message="running Android E2E on the host emulator")
@@ -339,7 +367,8 @@ class TartRunner:
                 pass
             # before the terminal status, so the dispatcher has them when it stops listening
             try:
-                self._ship_artifacts(jobdir, artifact_cb)
+                if outputs_verified:
+                    self._ship_artifacts(jobdir, artifact_cb)
             except Exception:  # noqa: BLE001
                 pass
             if stream_fp:
@@ -348,6 +377,9 @@ class TartRunner:
                 except Exception:  # noqa: BLE001
                     pass
             teardown_vm()
+            shutil.rmtree(os.path.join(jobdir, "in"), ignore_errors=True)
+            if not output.is_symlink():
+                shutil.rmtree(handoff, ignore_errors=True)
             with self._active_dirs_lock:
                 self._active_dirs.discard(jobdir)
             self._prune()

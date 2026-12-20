@@ -49,8 +49,7 @@ artifacts:
   max_files: 10
   max_file_bytes: 4194304         # 4 MiB
 
-# Vault access passed INTO the build VM. The mobile-app Fastfiles read signing/publish creds from
-# Vault themselves (load_vault_secrets), so the agent only forwards VAULT_ADDR + the current token.
+# Staging uses a separate AppRole per lane. Only release jobs use the host token file.
 # Requires the VM to reach Vault — via the scoped pf bridge (see GO-LIVE.md / bridge-vault.pf).
 vault_bridge:
   addr: https://vault.tech.cgholdings.internal
