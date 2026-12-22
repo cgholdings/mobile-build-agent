@@ -84,11 +84,16 @@ Only the resulting token, valid for at most one hour, enters the VM.
 For each Mac and role, have the Vault operator deliver the role ID and a fresh
 response-wrapping token through an approved private channel. The role ID comes
 from `auth/approle/role/<role>/role-id`. Request a wrapped write to
-`auth/approle/role/<role>/secret-id` with a short wrapping TTL. Preserve the
-accessor for revocation. Never pass these inputs in command arguments.
+`auth/approle/role/<role>/secret-id` with a five-minute wrapping TTL. Include
+the Mac name in the issuance metadata and record its accessor and expiration
+privately. Never pass these inputs in command arguments.
 
-Run the following in Bash from the agent checkout as the LaunchAgent user. The
-same steps replace credentials. Revoke the old SecretIDs after verifying the new jobs.
+Staging SecretIDs expire after 30 days. Schedule replacement by day 21, or
+earlier if Vault reports a shorter lifetime. Drain the Mac, repeat the
+enrollment below, verify all three roles with private jobs and revoke the old
+SecretIDs by accessor. Keep an overdue Mac off the queue until it is enrolled.
+
+Run the following in Bash from the agent checkout as the LaunchAgent user.
 
 ```bash
 (
@@ -125,6 +130,10 @@ installed Argo dispatcher pins the source SHA and both PR checks forward
 new config and account paths and coordinate the mobile-app merge, which triggers
 Firebase distribution. Check the staging deployment from main and an approved
 PR test on both platforms. The PR merge gate can merge a passing PR.
+
+The host checks the current main SHA before a staging build. If main advances
+while a job waits, the older job fails before receiving credentials. Check
+the newer run for both platforms. Keep the original job pinned to its SHA.
 
 Verify each checkout SHA and Vault audit role. A stale revision, unapproved PR
 or missing role must fail without a build. Confirm VM inputs and Android handoff
