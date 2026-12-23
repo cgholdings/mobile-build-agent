@@ -62,7 +62,10 @@ def vault_token(job, address, ca):
         raise AuthorizationError("Staging Vault requires an HTTPS origin")
     folder = Path(__file__).parent / "secrets" / role
     login = {key: (folder / key).read_text().strip() for key in ("role_id", "secret_id")}
-    auth = _request(url.netloc, "/v1/auth/approle/login", login=login, ca=ca)["auth"]
+    try:
+        auth = _request(url.netloc, "/v1/auth/approle/login", login=login, ca=ca)["auth"]
+    except AuthorizationError as exc:
+        raise AuthorizationError(f"{role} login rejected: {exc}") from None
     if not auth["client_token"] or set(auth["policies"]) - {"default"} != {role} or not 0 < auth["lease_duration"] <= 3600:
         raise AuthorizationError("Unexpected staging Vault policy or lease")
     return auth["client_token"]

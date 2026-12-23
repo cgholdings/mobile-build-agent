@@ -85,8 +85,9 @@ For each Mac and role, have the Vault operator deliver the role ID and a fresh
 response-wrapping token through an approved private channel. The role ID comes
 from `auth/approle/role/<role>/role-id`. Request a wrapped write to
 `auth/approle/role/<role>/secret-id` with a five-minute wrapping TTL. Include
-the Mac name in the issuance metadata and record its accessor and expiration
-privately. Never pass these inputs in command arguments.
+the Mac name in the issuance metadata. The enrollment below records the
+SecretID accessor, issue time and lifetime in a private file. Never pass
+credentials in command arguments.
 
 Staging SecretIDs expire after 30 days. Schedule replacement by day 21, or
 earlier if Vault reports a shorter lifetime. Drain the Mac, repeat the
@@ -98,7 +99,7 @@ Run the following in Bash from the agent checkout as the LaunchAgent user.
 ```bash
 (
   set +x
-  set -eu
+  set -euo pipefail
   umask 077
   export VAULT_ADDR=https://vault.tech.cgholdings.internal
   export VAULT_CACERT="$PWD/vault/platform-ca.crt"
@@ -110,12 +111,25 @@ Run the following in Bash from the agent checkout as the LaunchAgent user.
     read -rs -p " wrapping token " wrap </dev/tty
     test -n "$rid" && test -n "$wrap" || exit 1
     tmp=$(mktemp "$dir/.unwrap.XXXXXX")
-    trap 'rm -f "$tmp"' EXIT
-    VAULT_TOKEN="$wrap" vault unwrap -field=secret_id > "$tmp"
+    record=$(mktemp "$dir/.enrollment.XXXXXX")
+    trap 'rm -f "$tmp" "$record"' EXIT
+    VAULT_TOKEN="$wrap" vault unwrap -format=json | python3.12 -c '
+import datetime, json, pathlib, sys
+data = json.load(sys.stdin)["data"]
+assert data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] > 0
+pathlib.Path(sys.argv[1]).write_text(data["secret_id"])
+pathlib.Path(sys.argv[2]).write_text(json.dumps({
+    "role": sys.argv[3],
+    "secret_id_accessor": data["secret_id_accessor"],
+    "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "secret_id_ttl_seconds": data["secret_id_ttl"],
+}))
+' "$tmp" "$record" "$role"
     test -s "$tmp"
     printf '%s' "$rid" > "$dir/role_id"
     chmod 600 "$dir/role_id"
     mv "$tmp" "$dir/secret_id"
+    mv "$record" "$dir/enrollment.json"
     unset wrap rid
   done
 )
