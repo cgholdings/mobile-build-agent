@@ -92,7 +92,11 @@ credentials in command arguments.
 Staging SecretIDs expire after 30 days. Schedule replacement by day 21, or
 earlier if Vault reports a shorter lifetime. Drain the Mac, repeat the
 enrollment below, verify all three roles with private jobs and revoke the old
-SecretIDs by accessor. Keep an overdue Mac off the queue until it is enrolled.
+SecretIDs by accessor. The previous accessor stays in
+`enrollment.previous.json` until revocation is confirmed. Remove that file
+afterward. If an older installation has a SecretID without an enrollment
+record, reconcile and revoke it with the operator before replacing it. Keep an
+overdue Mac off the queue until it is enrolled.
 
 Run the following in Bash from the agent checkout as the LaunchAgent user.
 
@@ -107,6 +111,14 @@ Run the following in Bash from the agent checkout as the LaunchAgent user.
     dir="secrets/$role"
     mkdir -p "$dir"
     chmod 700 "$dir"
+    if [[ -e "$dir/enrollment.previous.json" ]]; then
+      echo "Reconcile the previous $role enrollment before replacing it." >&2
+      exit 1
+    fi
+    if [[ -e "$dir/secret_id" && ! -e "$dir/enrollment.json" ]]; then
+      echo "The existing $role enrollment has no accessor record." >&2
+      exit 1
+    fi
     read -rs -p "$role role ID " rid </dev/tty
     read -rs -p " wrapping token " wrap </dev/tty
     test -n "$rid" && test -n "$wrap" || exit 1
@@ -129,8 +141,11 @@ pathlib.Path(sys.argv[2]).write_text(json.dumps({
     test -s "$tmp"
     printf '%s' "$rid" > "$dir/role_id"
     chmod 600 "$dir/role_id"
-    mv "$tmp" "$dir/secret_id"
+    if [[ -e "$dir/enrollment.json" ]]; then
+      mv "$dir/enrollment.json" "$dir/enrollment.previous.json"
+    fi
     mv "$record" "$dir/enrollment.json"
+    mv "$tmp" "$dir/secret_id"
     unset wrap rid
   done
 )
@@ -154,6 +169,26 @@ Verify each checkout SHA and Vault audit role. A stale revision, unapproved PR
 or missing role must fail without a build. Confirm VM inputs and Android handoff
 files were deleted. If a check fails, pause delivery and restore the previously
 verified reader, credentials, dispatcher and agent revisions as a set.
+
+After the new jobs pass, the Vault operator revokes each recorded previous
+SecretID. Run this from the agent checkout with the operator's authenticated
+Vault CLI and trusted CA. A failed revoke leaves the record for investigation.
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  for role in mobile-staging-e2e mobile-staging-android mobile-staging-ios; do
+    previous="secrets/$role/enrollment.previous.json"
+    [[ -f "$previous" ]] || continue
+    accessor="$(python3.12 -c 'import json,sys; print(json.load(open(sys.argv[1]))["secret_id_accessor"])' "$previous")"
+    test -n "$accessor"
+    vault write "auth/approle/role/$role/secret-id-accessor/destroy" \
+      secret_id_accessor="$accessor" >/dev/null
+    rm "$previous"
+  done
+)
+```
 
 Watch the Mac during the run.
 ```bash

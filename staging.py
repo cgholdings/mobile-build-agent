@@ -61,7 +61,10 @@ def vault_token(job, address, ca):
     if url.scheme != "https" or url.path not in ("", "/") or url.username or url.query or url.fragment:
         raise AuthorizationError("Staging Vault requires an HTTPS origin")
     folder = Path(__file__).parent / "secrets" / role
-    login = {key: (folder / key).read_text().strip() for key in ("role_id", "secret_id")}
+    try:
+        login = {key: (folder / key).read_text().strip() for key in ("role_id", "secret_id")}
+    except OSError:
+        raise AuthorizationError(f"Staging Vault enrollment unavailable for {role}") from None
     try:
         auth = _request(url.netloc, "/v1/auth/approle/login", login=login, ca=ca)["auth"]
     except AuthorizationError as exc:
