@@ -116,7 +116,8 @@ Run the following in Bash from the agent checkout as the LaunchAgent user.
     VAULT_TOKEN="$wrap" vault unwrap -format=json | python3.12 -c '
 import datetime, json, pathlib, sys
 data = json.load(sys.stdin)["data"]
-assert data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] > 0
+if not (data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] > 0):
+    raise SystemExit("Incomplete wrapped AppRole credential")
 pathlib.Path(sys.argv[1]).write_text(data["secret_id"])
 pathlib.Path(sys.argv[2]).write_text(json.dumps({
     "role": sys.argv[3],
