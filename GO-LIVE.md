@@ -16,7 +16,7 @@ If `tart`/`vault` aren't on your PATH in a new shell: `export PATH=/opt/homebrew
 - **Build agent online** — connected to `rabbitmq.tech.cgholdings.internal:5671` (TLS), consuming
   `mobile.builds` as `mac-m4-01`. Both LaunchAgents installed (`RunAtLoad`+`KeepAlive`).
 - Build pipeline: checkout → `melos bootstrap` → `melos run gen` → build in `app/` → signed AAB
-  (`android/key.properties`) → fastlane (Play / TestFlight / Firebase) → status back to RabbitMQ.
+  → fastlane (Play / TestFlight / Firebase) → status back to RabbitMQ.
 
 ---
 
@@ -197,7 +197,10 @@ ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-The dispatcher supplies the read-only checkout token for staging. When iOS
+The dispatcher reads the committed `pubspec.lock` at the selected SHA. The
+checkout token lets Flutter fetch the app and its pinned private Dart clients.
+Adding or removing a client only changes the mobile repository. Confirm the
+GitHub App can read new client repositories. When iOS
 profiles need renewal it also supplies write access scoped to `ios-certificates`.
 The staging role can read the existing shared Apple and Firebase credentials.
 Restrict those provider accounts separately if they need narrower rights.
@@ -237,10 +240,12 @@ then `ssh -o StrictHostKeyChecking=no admin@$(tart ip scratch)` (admin/admin); `
 
 ## Troubleshooting
 - **Agent not online:** VPN up (`ifconfig | grep utun`); `nc -vz rabbitmq.tech.cgholdings.internal 5671`;
-  `cat vault/rabbitmq.env` (should have RABBIT_USER/PASS); `tail logs/agent.err.log`.
+  `test -s vault/rabbitmq.env`; `tail logs/agent.err.log`.
 - **Vault Agent errors:** `tail logs/vault-agent.err.log`; re-check `secrets/vault_secret_id` valid;
   CA at `vault/platform-ca.crt` (fingerprint `C3:3B:2A:…:65:E5`).
-- **Build fails at signing (Android):** ensure the repo's `android/app/build.gradle` reads
-  `key.properties` (standard Flutter convention); the agent writes that file from the Vault keystore.
+- **Android signing fails.** The app's Fastlane creates a temporary properties
+  file and sets `MOBILE_SIGNING_PROPERTIES` for `app/android/app/build.gradle.kts`.
+  Check the Fastlane step and that Gradle uses that path. Local builds can
+  still use `android/key.properties`. Keep signing inputs out of the workspace.
 - **VM won't boot / no IP:** must be in a GUI login session (auto-login on, not just SSH); `tart list`.
 - **After reboot nothing runs:** FileVault must be OFF and auto-login ON (steps 2–3).

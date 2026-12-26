@@ -129,7 +129,8 @@ For staging, `ref` is a full SHA and `staging_pr` is either empty for current ma
 or the number of an open same-repository PR to main labeled `e2e:merge`. The host
 checks the exact revision on GitHub before logging into Vault. Only test lanes
 accept a PR. Only staging iOS deployment, including a combined deployment, accepts
-`match_token` for certificate renewal. The regular staging checkout token has read access.
+`match_token` for certificate renewal. The checkout token reads the app and its private Dart clients
+selected by the pinned revision’s `pubspec.lock`.
 Keep write access to the jobs exchange restricted to the trusted Argo dispatcher.
 
 The agent publishes to exchange `mobile.status` (routing key = `job_id`): coarse
