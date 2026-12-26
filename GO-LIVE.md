@@ -197,8 +197,9 @@ ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-The dispatcher reads the committed `pubspec.lock` at the selected SHA. The
-checkout token lets Flutter fetch the app and its pinned private Dart clients.
+The dispatcher reads `pubspec.lock` at the selected SHA and verifies the client
+package names at their locked revisions. The read-only checkout token lets
+Flutter fetch the app and its declared clients.
 Adding or removing a client only changes the mobile repository. Confirm the
 GitHub App can read new client repositories. When iOS
 profiles need renewal it also supplies write access scoped to `ios-certificates`.
