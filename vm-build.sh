@@ -116,13 +116,19 @@ export VAULT_ADDR VAULT_TOKEN
 
 # ---- ensure the repo's pinned toolchain is present (make init assumes it; instant when baked) ----
 emit building init 0.25 "fvm install (pinned Flutter)"
-run fvm install || run bash -c "cd app 2>/dev/null && fvm install" || true
+init_args=(init)
+if [[ "$MAKE_TARGET" == *-staging ]]; then
+  run fvm install --skip-pub-get || run bash -c "cd app && fvm install --skip-pub-get" || fail init 0.25 "pinned Flutter install failed"
+  init_args+=(CI=true)
+else
+  run fvm install || run bash -c "cd app 2>/dev/null && fvm install" || true
+fi
 # app/.ruby-version pins Ruby for pod install / fastlane (rbenv). -s = skip if already installed.
 run bash -c "cd '$WORK/src/app' 2>/dev/null && rbenv install -s" || run rbenv install -s || true
 
 # ---- make init (FVM/Melos bootstrap, codegen, pods, fastlane gems) -----------
 emit building init 0.30 "make init"
-run make init || fail init 0.30 "make init failed"
+run make "${init_args[@]}" || fail init 0.30 "make init failed"
 
 # Files the job leaves here are shipped back to Argo as the run's artifacts (the mobile-app
 # E2E script writes failure screenshots here). Lives on the host share, so it survives teardown.

@@ -72,7 +72,9 @@ Also confirm it's visible as a consumer: RabbitMQ mgmt UI `https://rabbitmq-mgmt
 ## Staging credentials
 
 Pause new submissions and drain queued and active jobs on every Mac. Install the
-platform roles first. The host logs in for each job using the approved role below.
+platform roles first. Enroll each Mac once as `mobile-staging-agent`. For
+each approved job the host requests and immediately consumes a fresh single-use
+SecretID for the lane below. Its lifetime is 60 seconds.
 Only the resulting token, valid for at most one hour, enters the VM.
 
 | AppRole | Approves | Vault inputs |
@@ -81,24 +83,17 @@ Only the resulting token, valid for at most one hour, enters the VM.
 | `mobile-staging-android` | Android deployment on current main | Mobile config and Firebase |
 | `mobile-staging-ios` | iOS or combined deployment on current main | Mobile config, Firebase, Match password and App Store Connect |
 
-For each Mac and role, have the Vault operator deliver the role ID and a fresh
-response-wrapping token through an approved private channel. The role ID comes
-from `auth/approle/role/<role>/role-id`. Request a wrapped write to
-`auth/approle/role/<role>/secret-id` with a five-minute wrapping TTL. Include
-the Mac name in the issuance metadata. The enrollment below records the
-SecretID accessor, issue time and lifetime in a private file. Never pass
-credentials in command arguments.
+The staging issuer cannot read application data. It can issue credentials
+only for these three roles. It is separate from the release Vault Agent.
+The operator issues a distinct, response-wrapped SecretID per Mac for
+`auth/approle/role/mobile-staging-agent` and records its accessor and Mac
+name privately. Use five-minute wrapping and deliver the role ID and wrapping
+token privately. The host enrollment stays valid until revoked. Rotate it on
+ownership changes or replacement, and revoke it when retiring the Mac.
+No lane credentials are stored between builds.
 
-Staging SecretIDs expire after 30 days. Schedule replacement by day 21, or
-earlier if Vault reports a shorter lifetime. Drain the Mac, repeat the
-enrollment below, verify all three roles with private jobs and revoke the old
-SecretIDs by accessor. The previous accessor stays in
-`enrollment.previous.json` until revocation is confirmed. Remove that file
-afterward. If an older installation has a SecretID without an enrollment
-record, reconcile and revoke it with the operator before replacing it. Keep an
-overdue Mac off the queue until it is enrolled.
-
-Run the following in Bash from the agent checkout as the LaunchAgent user.
+With the queue drained, run in Bash from the checkout as the LaunchAgent user.
+On replacement keep the previous accessor until verification succeeds.
 
 ```bash
 (
@@ -107,47 +102,27 @@ Run the following in Bash from the agent checkout as the LaunchAgent user.
   umask 077
   export VAULT_ADDR=https://vault.tech.cgholdings.internal
   export VAULT_CACERT="$PWD/vault/platform-ca.crt"
-  for role in mobile-staging-e2e mobile-staging-android mobile-staging-ios; do
-    dir="secrets/$role"
-    mkdir -p "$dir"
-    chmod 700 "$dir"
-    if [[ -e "$dir/enrollment.previous.json" ]]; then
-      echo "Reconcile the previous $role enrollment before replacing it." >&2
-      exit 1
-    fi
-    if [[ -e "$dir/secret_id" && ! -e "$dir/enrollment.json" ]]; then
-      echo "The existing $role enrollment has no accessor record." >&2
-      exit 1
-    fi
-    read -rs -p "$role role ID " rid </dev/tty
-    read -rs -p " wrapping token " wrap </dev/tty
-    test -n "$rid" && test -n "$wrap" || exit 1
-    tmp=$(mktemp "$dir/.unwrap.XXXXXX")
-    record=$(mktemp "$dir/.enrollment.XXXXXX")
-    trap 'rm -f "$tmp" "$record"' EXIT
-    VAULT_TOKEN="$wrap" vault unwrap -format=json | python3.12 -c '
-import datetime, json, pathlib, sys
+  dir=secrets/mobile-staging-agent
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  test ! -e "$dir/previous.accessor" || { echo "Resolve the previous enrollment first"; exit 1; }
+  read -rs -p "Staging issuer role ID " rid </dev/tty
+  read -rs -p "Wrapping token " wrap </dev/tty
+  test -n "$rid" && test -n "$wrap"
+  VAULT_TOKEN="$wrap" vault unwrap -format=json | ROLE_ID="$rid" python3.12 -c '
+import json, os, pathlib, sys, tempfile
+folder = pathlib.Path(sys.argv[1])
+current = folder / "enrollment.json"
 data = json.load(sys.stdin)["data"]
-if not (data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] > 0):
-    raise SystemExit("Incomplete wrapped AppRole credential")
-pathlib.Path(sys.argv[1]).write_text(data["secret_id"])
-pathlib.Path(sys.argv[2]).write_text(json.dumps({
-    "role": sys.argv[3],
-    "secret_id_accessor": data["secret_id_accessor"],
-    "issued_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    "secret_id_ttl_seconds": data["secret_id_ttl"],
-}))
-' "$tmp" "$record" "$role"
-    test -s "$tmp"
-    printf '%s' "$rid" > "$dir/role_id"
-    chmod 600 "$dir/role_id"
-    if [[ -e "$dir/enrollment.json" ]]; then
-      mv "$dir/enrollment.json" "$dir/enrollment.previous.json"
-    fi
-    mv "$record" "$dir/enrollment.json"
-    mv "$tmp" "$dir/secret_id"
-    unset wrap rid
-  done
+if not (data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] == 0):
+    raise SystemExit("Unexpected issuer enrollment")
+with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
+    json.dump({"role_id": os.environ["ROLE_ID"], "secret_id": data["secret_id"],
+               "accessor": data["secret_id_accessor"]}, tmp)
+if current.exists():
+    (folder / "previous.accessor").write_text(json.loads(current.read_text())["accessor"])
+os.replace(tmp.name, current)
+' "$dir"
 )
 ```
 
@@ -170,23 +145,19 @@ or missing role must fail without a build. Confirm VM inputs and Android handoff
 files were deleted. If a check fails, pause delivery and restore the previously
 verified reader, credentials, dispatcher and agent revisions as a set.
 
-After the new jobs pass, the Vault operator revokes each recorded previous
-SecretID. Run this from the agent checkout with the operator's authenticated
-Vault CLI and trusted CA. A failed revoke leaves the record for investigation.
+After a successful replacement the operator revokes the previous enrollment
+with the trusted Vault CLI. Keep the accessor record if revocation fails.
 
 ```bash
 (
   set +x
-  set -euo pipefail
-  for role in mobile-staging-e2e mobile-staging-android mobile-staging-ios; do
-    previous="secrets/$role/enrollment.previous.json"
-    [[ -f "$previous" ]] || continue
-    accessor="$(python3.12 -c 'import json,sys; print(json.load(open(sys.argv[1]))["secret_id_accessor"])' "$previous")"
-    test -n "$accessor"
-    vault write "auth/approle/role/$role/secret-id-accessor/destroy" \
-      secret_id_accessor="$accessor" >/dev/null
+  set -eu
+  previous=secrets/mobile-staging-agent/previous.accessor
+  if [[ -s "$previous" ]]; then
+    vault write auth/approle/role/mobile-staging-agent/secret-id-accessor/destroy \
+      secret_id_accessor=- < "$previous" >/dev/null
     rm "$previous"
-  done
+  fi
 )
 ```
 
@@ -197,13 +168,13 @@ ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-The dispatcher reads `pubspec.lock` at the selected SHA and verifies the client
+The dispatcher reads `pubspec.lock` at the selected SHA and verifies the private client
 package names at their locked revisions. The read-only checkout token lets
 Flutter fetch the app and its declared clients.
 Adding or removing a client only changes the mobile repository. Confirm the
 GitHub App can read new client repositories. When iOS
 profiles need renewal it also supplies write access scoped to `ios-certificates`.
-The staging role can read the existing shared Apple and Firebase credentials.
+Only the iOS staging deploy role reads the shared Apple inputs. Both deploy roles read Firebase.
 Restrict those provider accounts separately if they need narrower rights.
 
 ---

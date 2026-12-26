@@ -15,7 +15,7 @@ RabbitMQ (EKS) ──job──▶ agent.py (host, launchd) ──▶ Tart VM (Xc
 - Host stays minimal: **Homebrew, tart, vault, python3 + pika/paramiko, git**. No Xcode/signing on the host.
 - Heavy toolchain + signing live **inside the VM image** (`mobile-builder-base`).
 - Fastlane reads signing and distribution credentials inside the VM. Staging receives a
-  per-job Vault token. Configure [all three staging roles](GO-LIVE.md#staging-credentials) on every Mac.
+  per-job Vault token. Complete [one staging enrollment](GO-LIVE.md#staging-credentials) per Mac.
 - The cluster half (RabbitMQ + Argo dispatch) is set up separately — the job/status contract there
   **must match** `config.yaml` + `vm-build.sh` here.
 
@@ -34,7 +34,7 @@ cd ~/mobile-build-agent
 ./install.sh                      # guided, idempotent — see below
 ```
 
-Keep the new Mac off the build queue until all staging roles are provisioned.
+Keep the new Mac off the build queue until its staging enrollment has been verified.
 
 `install.sh` is safe to re-run and works from any clone path / username (it renders host-specific
 files from templates). It walks through:
@@ -123,7 +123,7 @@ Runtime/secret files are git-ignored: `config.yaml`, `vault-agent.hcl`, rendered
 ## Job & status contract
 
 A job carries `job_id`, `repo`, `ref`, `make_target` and `github_token`. The VM checks out
-the revision, then runs `make init` and `make <make_target>` from the mobile repository.
+the revision, then runs `make init` and `make <make_target>` from the mobile repository. Staging installs the pinned SDK without resolving packages and passes `CI=true` to initialization so the first resolution enforces the committed lockfile.
 
 For staging, `ref` is a full SHA and `staging_pr` is either empty for current main
 or the number of an open same-repository PR to main labeled `e2e:merge`. The host
