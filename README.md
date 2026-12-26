@@ -14,8 +14,8 @@ RabbitMQ (EKS) ──job──▶ agent.py (host, launchd) ──▶ Tart VM (Xc
 
 - Host stays minimal: **Homebrew, tart, vault, python3 + pika/paramiko, git**. No Xcode/signing on the host.
 - Heavy toolchain + signing live **inside the VM image** (`mobile-builder-base`).
-- Signing/publish creds are read from **Vault inside the VM** (fastlane `load_vault_secrets`); the host
-  only forwards `VAULT_ADDR` + a short-lived Vault token. No signing secrets ever touch host disk.
+- Fastlane reads signing and distribution credentials inside the VM. Staging receives a
+  per-job Vault token. Complete [one staging enrollment](GO-LIVE.md#staging-credentials) per Mac.
 - The cluster half (RabbitMQ + Argo dispatch) is set up separately — the job/status contract there
   **must match** `config.yaml` + `vm-build.sh` here.
 
@@ -25,13 +25,16 @@ RabbitMQ (EKS) ──job──▶ agent.py (host, launchd) ──▶ Tart VM (Xc
 
 Prereqs: an Apple-Silicon Mac on the corporate **VPN** (so it can reach `*.tech.cgholdings.internal`),
 with **Homebrew** installed. You'll also need, from the platform/cluster owners:
-its **AppRole** (`mobile-build-agent`) `role_id` + a response-wrapped `secret_id`, and a RabbitMQ user.
+the host **AppRole** (`mobile-build-agent`) `role_id` and a response-wrapped `secret_id`,
+a RabbitMQ user, and [the staging credentials](GO-LIVE.md#staging-credentials).
 
 ```bash
 git clone <this-repo-url> ~/mobile-build-agent
 cd ~/mobile-build-agent
 ./install.sh                      # guided, idempotent — see below
 ```
+
+Keep the new Mac off the build queue until its staging enrollment has been verified.
 
 `install.sh` is safe to re-run and works from any clone path / username (it renders host-specific
 files from templates). It walks through:
@@ -119,10 +122,16 @@ Runtime/secret files are git-ignored: `config.yaml`, `vault-agent.hcl`, rendered
 
 ## Job & status contract
 
-A job is `{job_id, repo, ref, make_target, github_token}`. The agent does
-`git checkout <ref>` → `make init` → `make <make_target>` inside the VM — the **mobile-app repo's
-Makefile + fastlane own the actual build + publish**. `make_target` is e.g. `deploy-staging`
-(Firebase), `deploy-production` (TestFlight + Play internal), `promote-release` (App Store + Play prod).
+A job carries `job_id`, `repo`, `ref`, `make_target` and `github_token`. The VM checks out
+the revision, then runs `make init` and `make <make_target>` from the mobile repository. Staging installs the pinned SDK without resolving packages and passes `CI=true` to initialization so the first resolution enforces the committed lockfile.
+
+For staging, `ref` is a full SHA and `staging_pr` is either empty for current main
+or the number of an open same-repository PR to main labeled `e2e:merge`. The host
+checks the exact revision on GitHub before logging into Vault. Only test lanes
+accept a PR. Only staging iOS deployment, including a combined deployment, accepts
+`match_token` for certificate renewal. The checkout token reads the app and its private Dart packages
+selected by the pinned revision’s `pubspec.lock`.
+Keep write access to the jobs exchange restricted to the trusted Argo dispatcher.
 
 The agent publishes to exchange `mobile.status` (routing key = `job_id`): coarse
 `accepted → building → publishing → succeeded|failed` status messages, plus batched
@@ -174,8 +183,8 @@ for the PR merge gate, `make <ios|android>-e2e-smoke-production` hourly; mobile-
 - On failure the suite logs `E2E_SCREENSHOT <name>` and holds the screen; the screenshot (iOS:
   `simctl io`, in the VM; Android: `adb screencap`, on the host) lands in `out/artifacts/` and
   is shipped back as an artifact.
-- The APK embeds the E2E test account's credentials (dart-defines). It only ever exists in the
-  job dir on this host, which `keep_jobs` rotates.
+- The APK embeds the E2E account. The agent removes the handoff directory and
+  the VM inputs at teardown. Check for interrupted jobs after any host crash.
 
 ---
 

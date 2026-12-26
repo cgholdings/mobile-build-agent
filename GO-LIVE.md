@@ -12,12 +12,11 @@ If `tart`/`vault` aren't on your PATH in a new shell: `export PATH=/opt/homebrew
 ## Already done (automated, verified)
 - Homebrew, **Tart 2.32.1**, **Vault CLI**, Python 3.12 venv, agent code.
 - **Base VM image `mobile-builder-base`** — Flutter, melos, fastlane, Android SDK 34, cocoapods, iOS SDK.
-- **Vault Agent** (AppRole) renders + refreshes: CA, `vault/rabbitmq.env`, `vault/publish.env`,
-  `secrets/asc_key.p8`, `secrets/play-sa.json`, `secrets/upload-keystore.jks`.
+- **Vault Agent** supplies the internal CA, `vault/rabbitmq.env` and its own token sink.
 - **Build agent online** — connected to `rabbitmq.tech.cgholdings.internal:5671` (TLS), consuming
   `mobile.builds` as `mac-m4-01`. Both LaunchAgents installed (`RunAtLoad`+`KeepAlive`).
 - Build pipeline: checkout → `melos bootstrap` → `melos run gen` → build in `app/` → signed AAB
-  (`android/key.properties`) → fastlane (Play / TestFlight / Firebase) → status back to RabbitMQ.
+  → fastlane (Play / TestFlight / Firebase) → status back to RabbitMQ.
 
 ---
 
@@ -70,27 +69,121 @@ Then reboot once and re-run the above — proves auto-login + auto-start actuall
 Also confirm it's visible as a consumer: RabbitMQ mgmt UI `https://rabbitmq-mgmt.tech.cgholdings.internal`
 (over VPN) → Connections/Consumers → `cg-build-agent/mac-m4-01`.
 
-## 6. Test the full pipe from Argo (run on the cluster / machine with `argo`)
-Job schema is `{job_id, repo, ref, make_target}` — the agent runs `git checkout <ref>` →
-`make init` → `make <make_target>`; the **repo's Makefile owns build + publish**.
-`make_target` ∈ `deploy-staging` (Firebase) · `deploy-production` (TestFlight + Play internal) ·
-`promote-release` (App Store + Play production).
+## Staging credentials
+
+Pause new submissions and drain queued and active jobs on every Mac. Install the
+platform roles first. Enroll each Mac once as `mobile-staging-agent`. For
+each approved job the host requests and immediately consumes a fresh single-use
+SecretID for the lane below. Its lifetime is 60 seconds.
+Only the resulting token, valid for at most one hour, enters the VM.
+
+| AppRole | Approves | Vault inputs |
+|---|---|---|
+| `mobile-staging-e2e` | Both test lanes on current main or a labeled same-repo PR | Montage mobile config and staging test account |
+| `mobile-staging-android` | Android deployment on current main | Mobile config and Firebase |
+| `mobile-staging-ios` | iOS or combined deployment on current main | Mobile config, Firebase, Match password and App Store Connect |
+
+The staging issuer cannot read application data. It can issue credentials
+only for these three roles. It is separate from the release Vault Agent.
+The operator issues a distinct, response-wrapped SecretID per Mac for
+`auth/approle/role/mobile-staging-agent` and records its accessor and Mac
+name privately. Use five-minute wrapping and deliver the role ID and wrapping
+token privately. The host enrollment stays valid until revoked. Rotate it on
+ownership changes or replacement, and revoke it when retiring the Mac.
+No lane credentials are stored between builds.
+
+With the queue drained, run in Bash from the checkout as the LaunchAgent user.
+On replacement keep the previous accessor until verification succeeds.
+
 ```bash
-argo submit --from workflowtemplate/run-mobile-build -n argo \
-  -p job-json='{"repo":"https://github.com/cgholdings/mobile-app.git","ref":"main","make_target":"deploy-staging"}'
+(
+  set +x
+  set -euo pipefail
+  umask 077
+  export VAULT_ADDR=https://vault.tech.cgholdings.internal
+  export VAULT_CACERT="$PWD/vault/platform-ca.crt"
+  dir=secrets/mobile-staging-agent
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  test ! -e "$dir/previous.accessor" || { echo "Resolve the previous enrollment first"; exit 1; }
+  read -rs -p "Staging issuer role ID " rid </dev/tty
+  read -rs -p "Wrapping token " wrap </dev/tty
+  test -n "$rid" && test -n "$wrap"
+  VAULT_TOKEN="$wrap" vault unwrap -format=json | ROLE_ID="$rid" python3.12 -c '
+import json, os, pathlib, sys, tempfile
+folder = pathlib.Path(sys.argv[1])
+current = folder / "enrollment.json"
+data = json.load(sys.stdin)["data"]
+if not (data["secret_id"] and data["secret_id_accessor"] and data["secret_id_ttl"] == 0):
+    raise SystemExit("Unexpected issuer enrollment")
+with tempfile.NamedTemporaryFile(mode="w", dir=folder, delete=False) as tmp:
+    json.dump({"role_id": os.environ["ROLE_ID"], "secret_id": data["secret_id"],
+               "accessor": data["secret_id_accessor"]}, tmp)
+if current.exists():
+    (folder / "previous.accessor").write_text(json.loads(current.read_text())["accessor"])
+os.replace(tmp.name, current)
+' "$dir"
+)
 ```
-Watch it on the Mac:
+
+## 6. Verify the approved staging rollout
+
+During the approved mobile hold, freeze merges and disable the staging deploy
+and E2E merge workflows in mobile-app. Drain dispatched work before updating
+agents. Verify host Python trusts GitHub, the installed FVM supports
+`--skip-pub-get` and the lane SecretID response reports one permitted use.
+Restart each updated agent with
+`launchctl kickstart -k gui/$(id -u)/com.cgholdings.buildagent`. Confirm the
+installed dispatcher pins the SHA and forwards `staging_pr`. Keep old agents
+offline. Test the held revision in an isolated checkout with build-only targets.
+
+Only after approval to distribute, restore staging deploy before the coordinated
+main push and verify both Firebase releases. Update open PR branches before
+restoring the E2E workflow. Only label a PR `e2e:merge` if it may merge and
+publish. Follow the platform staging migration runbook for the rollback window.
+
+The host checks the current main SHA before a staging build. If main advances
+while a job waits, the older job fails before receiving credentials. Check
+the newer run for both platforms. Keep the original job pinned to its SHA.
+A GitHub or Vault outage also stops a job. Check recovery and recheck the
+revision before an approved retry. Do not requeue an old job.
+
+Verify each checkout SHA and Vault audit role. A stale revision, unapproved PR
+or missing role must fail without a build. Confirm VM inputs and Android handoff
+files were deleted. If a check fails, pause delivery and restore the previously
+verified reader, credentials, dispatcher and agent revisions as a set.
+
+After a successful replacement the operator revokes the previous enrollment
+with the trusted Vault CLI. Keep the accessor record if revocation fails.
+
+```bash
+(
+  set +x
+  set -eu
+  previous=secrets/mobile-staging-agent/previous.accessor
+  if [[ -s "$previous" ]]; then
+    vault write auth/approle/role/mobile-staging-agent/secret-id-accessor/destroy \
+      secret_id_accessor=- < "$previous" >/dev/null
+    rm "$previous"
+  fi
+)
+```
+
+Watch the Mac during the run.
 ```bash
 tail -f $AGENT/logs/agent.out.log        # job pickup + phase status
 ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-**Prerequisites for a real build to pass** (both cluster/repo-side):
-- **Git auth** for the private repo — a deploy key in Vault (rendered to `_creds.git_ssh_key`).
-- **Gradle URL** pinned to GitHub in the repo (the default CDN fails from this VPN — see below).
-- The **mobile-app Makefile's cred contract**: it must read the Vault creds under the env-var names
-  the agent exports (see the credentials block in `vm-build.sh`) — confirm/align with the repo owner.
+The dispatcher reads `pubspec.lock` at the selected SHA and verifies each private
+package name at its locked revision and path. The read-only checkout token lets
+Flutter fetch the app and its declared packages.
+Adding or removing a client only changes the mobile repository. Confirm the
+GitHub App can read new client repositories. When iOS
+profiles need renewal it also supplies write access scoped to `ios-certificates`.
+Only the iOS staging deploy role reads the shared Apple inputs. Both deploy roles read Firebase.
+Restrict those provider accounts separately if they need narrower rights.
 
 ---
 
@@ -127,10 +220,12 @@ then `ssh -o StrictHostKeyChecking=no admin@$(tart ip scratch)` (admin/admin); `
 
 ## Troubleshooting
 - **Agent not online:** VPN up (`ifconfig | grep utun`); `nc -vz rabbitmq.tech.cgholdings.internal 5671`;
-  `cat vault/rabbitmq.env` (should have RABBIT_USER/PASS); `tail logs/agent.err.log`.
+  `test -s vault/rabbitmq.env`; `tail logs/agent.err.log`.
 - **Vault Agent errors:** `tail logs/vault-agent.err.log`; re-check `secrets/vault_secret_id` valid;
   CA at `vault/platform-ca.crt` (fingerprint `C3:3B:2A:…:65:E5`).
-- **Build fails at signing (Android):** ensure the repo's `android/app/build.gradle` reads
-  `key.properties` (standard Flutter convention); the agent writes that file from the Vault keystore.
+- **Android signing fails.** The app's Fastlane creates a temporary properties
+  file and sets `MOBILE_SIGNING_PROPERTIES` for `app/android/app/build.gradle.kts`.
+  Check the Fastlane step and that Gradle uses that path. Local builds can
+  still use `android/key.properties`. Keep signing inputs out of the workspace.
 - **VM won't boot / no IP:** must be in a GUI login session (auto-login on, not just SSH); `tart list`.
 - **After reboot nothing runs:** FileVault must be OFF and auto-login ON (steps 2–3).

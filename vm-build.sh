@@ -2,7 +2,6 @@
 # Runs INSIDE the ephemeral Tart VM. Checks out the repo at the job's ref, then runs the
 # mobile-app Makefile — which owns the ENTIRE build + publish (fastlane, flavors, signing, stores).
 # The agent only does: git checkout -> make init -> make <make_target>.
-# Vault-rendered creds are exported as env so the repo's make/fastlane can authenticate.
 # Reports progress as "@@STATUS {json}" lines on stdout and its outcome as the exit code plus
 # out/result.json; the host turns those into the job's status on RabbitMQ.
 set -uo pipefail
@@ -71,16 +70,16 @@ GITHUB_TOKEN=$(get github_token)      # short-lived GitHub App installation toke
 echo "=== job $(get job_id): $REPO @ $REF -> make $MAKE_TARGET ===" >"$BUILD_LOG"
 
 # ---- credentials -------------------------------------------------------------
-# The mobile-app Fastfiles pull all signing/publish creds from Vault themselves
-# (before_all -> load_vault_secrets). The agent only provides Vault access + the GitHub App token.
-export VAULT_ADDR=$(get vault_addr https://vault.tech.cgholdings.internal)
-export VAULT_TOKEN=$(get vault_token)   # short-lived Vault Agent token, injected by the host
-export GITHUB_TOKEN=$(get github_token)
+VAULT_ADDR=$(get vault_addr https://vault.tech.cgholdings.internal)
+VAULT_TOKEN=$(get vault_token)
+export GITHUB_TOKEN
 GIT_KEY=$(get _creds.git_ssh_key)       # optional SSH fallback if no github_token
-# The internal platform CA that signs Vault's certificate (host's live copy), for anything in
-# the VM that verifies TLS to Vault — e.g. the mobile-app E2E script's curl.
 VAULT_CACERT=$(get _creds.vault_cacert)
-[ -n "$VAULT_CACERT" ] && [ -f "$VAULT_CACERT" ] && export VAULT_CACERT || unset VAULT_CACERT
+if [ -f "$VAULT_CACERT" ]; then
+  export VAULT_CACERT
+else
+  unset VAULT_CACERT
+fi
 [ -z "$VAULT_TOKEN" ] && fail creds 0.05 "no vault_token in job context (host injects it)"
 
 # ---- checkout ---------------------------------------------------------------
@@ -92,6 +91,13 @@ if [ -n "$GITHUB_TOKEN" ]; then
   # authenticated. Via header (not URL) so it isn't in remote configs; VM is torn down after.
   AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
   git config --global "http.https://github.com/.extraheader" "$AUTH"
+  MATCH_TOKEN=$(get match_token)
+  if [ -n "$MATCH_TOKEN" ]; then
+    # Git accumulates extra headers. Clear the checkout credential before selecting Match's.
+    match_header="http.https://github.com/cgholdings/ios-certificates.git.extraheader"
+    git config --global "$match_header" "" || fail creds 0.10 "cannot isolate Match checkout"
+    git config --global --add "$match_header" "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$MATCH_TOKEN" | base64 | tr -d '\n')" || fail creds 0.10 "cannot configure Match checkout"
+  fi
   run git clone "$REPO" "$WORK/src" || fail checkout 0.10 "git clone failed (bad/expired GitHub App token?)"
 elif [ -n "$GIT_KEY" ]; then
   export GIT_SSH_COMMAND="ssh -i '$GIT_KEY' -o StrictHostKeyChecking=no"
@@ -100,17 +106,29 @@ else
   run git clone "$REPO" "$WORK/src" || fail checkout 0.10 "git clone failed (private repo needs auth)"
 fi
 cd "$WORK/src" || fail checkout 0.10 "repo dir missing"
-run git checkout "$REF" || fail checkout 0.10 "git checkout $REF failed"
+if [[ "$MAKE_TARGET" == *-staging ]]; then
+  run git checkout --detach "$REF" || fail checkout 0.10 "staging checkout failed"
+  [[ "$(git rev-parse HEAD)" == "$REF" ]] || fail checkout 0.10 "staging SHA mismatch"
+else
+  run git checkout "$REF" || fail checkout 0.10 "git checkout $REF failed"
+fi
+export VAULT_ADDR VAULT_TOKEN
 
 # ---- ensure the repo's pinned toolchain is present (make init assumes it; instant when baked) ----
 emit building init 0.25 "fvm install (pinned Flutter)"
-run fvm install || run bash -c "cd app 2>/dev/null && fvm install" || true
+init_args=(init)
+if [[ "$MAKE_TARGET" == *-staging ]]; then
+  run fvm install --skip-pub-get || run bash -c "cd app && fvm install --skip-pub-get" || fail init 0.25 "pinned Flutter install failed"
+  init_args+=(CI=true)
+else
+  run fvm install || run bash -c "cd app 2>/dev/null && fvm install" || true
+fi
 # app/.ruby-version pins Ruby for pod install / fastlane (rbenv). -s = skip if already installed.
 run bash -c "cd '$WORK/src/app' 2>/dev/null && rbenv install -s" || run rbenv install -s || true
 
 # ---- make init (FVM/Melos bootstrap, codegen, pods, fastlane gems) -----------
 emit building init 0.30 "make init"
-run make init || fail init 0.30 "make init failed"
+run make "${init_args[@]}" || fail init 0.30 "make init failed"
 
 # Files the job leaves here are shipped back to Argo as the run's artifacts (the mobile-app
 # E2E script writes failure screenshots here). Lives on the host share, so it survives teardown.
