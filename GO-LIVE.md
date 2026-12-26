@@ -128,17 +128,25 @@ os.replace(tmp.name, current)
 
 ## 6. Verify the approved staging rollout
 
-Update every idle agent and restart its build service with
+During the approved mobile hold, freeze merges and disable the staging deploy
+and E2E merge workflows in mobile-app. Drain dispatched work before updating
+agents. Verify host Python trusts GitHub, the installed FVM supports
+`--skip-pub-get` and the lane SecretID response reports one permitted use.
+Restart each updated agent with
 `launchctl kickstart -k gui/$(id -u)/com.cgholdings.buildagent`. Confirm the
-installed Argo dispatcher pins the source SHA and both PR checks forward
-`staging_pr`. Old agents must be offline before resuming submissions. Verify the
-new config and account paths and coordinate the mobile-app merge, which triggers
-Firebase distribution. Check the staging deployment from main and an approved
-PR test on both platforms. The PR merge gate can merge a passing PR.
+installed dispatcher pins the SHA and forwards `staging_pr`. Keep old agents
+offline. Test the held revision in an isolated checkout with build-only targets.
+
+Only after approval to distribute, restore staging deploy before the coordinated
+main push and verify both Firebase releases. Update open PR branches before
+restoring the E2E workflow. Only label a PR `e2e:merge` if it may merge and
+publish. Follow the platform staging migration runbook for the rollback window.
 
 The host checks the current main SHA before a staging build. If main advances
 while a job waits, the older job fails before receiving credentials. Check
 the newer run for both platforms. Keep the original job pinned to its SHA.
+A GitHub or Vault outage also stops a job. Check recovery and recheck the
+revision before an approved retry. Do not requeue an old job.
 
 Verify each checkout SHA and Vault audit role. A stale revision, unapproved PR
 or missing role must fail without a build. Confirm VM inputs and Android handoff
@@ -168,9 +176,9 @@ ls -lt $AGENT/build-workspace/*/out/     # per-job build.log
 ```
 The Argo node streams `accepted → building (checkout, init) → publishing (make target) → succeeded`.
 
-The dispatcher reads `pubspec.lock` at the selected SHA and verifies the private client
-package names at their locked revisions. The read-only checkout token lets
-Flutter fetch the app and its declared clients.
+The dispatcher reads `pubspec.lock` at the selected SHA and verifies each private
+package name at its locked revision and path. The read-only checkout token lets
+Flutter fetch the app and its declared packages.
 Adding or removing a client only changes the mobile repository. Confirm the
 GitHub App can read new client repositories. When iOS
 profiles need renewal it also supplies write access scoped to `ios-certificates`.

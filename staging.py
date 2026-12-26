@@ -47,7 +47,9 @@ def _authorized(job, role):
     github = {"Authorization": f"Bearer {job['github_token']}", "User-Agent": "mobile-build-agent"}
     if pr == "":
         ref = _request("api.github.com", f"/repos/{REPOSITORY}/git/ref/heads/main", headers=github)
-        return ref["object"]["sha"] == sha
+        if ref["object"]["sha"] != sha:
+            raise AuthorizationError("Staging revision differs from current main. Check the latest build.")
+        return True
     if role != "mobile-staging-e2e" or not re.fullmatch("[1-9][0-9]*", pr):
         return False
     pull = _request("api.github.com", f"/repos/{REPOSITORY}/pulls/{pr}", headers=github)
